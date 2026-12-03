@@ -36,7 +36,7 @@ export async function runTick({ db, sender, now = () => new Date(), catchUpMinut
   const checkedIn = new Set<string>(
     open
       .filter((a: { shiftId: number | null }) => a.shiftId !== null)
-      .map((a: { userId: number; shiftId: number; dateKey: string }) => `${a.userId}:${a.shiftId}:${a.dateKey}`),
+      .map((a: { userId: number; shiftId: number | null; dateKey: string }) => `${a.userId}:${a.shiftId}:${a.dateKey}`),
   );
 
   let sent = 0;
