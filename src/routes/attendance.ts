@@ -68,13 +68,13 @@ export function attendanceRouter(db: Db, auth: Auth, now: () => Date) {
       const site = await db.siteSetting.findUnique({ where: { id: 1 } });
       assertWithinSite(site, { lat, lng, accuracy });
 
-      // 2. Jadwal: user yang punya jadwal hanya bisa absen di dalam jendela shift-nya
+      // 2. Jadwal: user hanya bisa absen di dalam jendela shift-nya
       const shifts = await db.shift.findMany({ where: { userId } });
       const shift = shifts.length
         ? resolveShift(shifts, t.dayOfWeek, t.minuteOfDay, config.SHIFT_EARLY_MINUTES)
         : null;
-      if (shifts.length > 0 && !shift) {
-        throw new HttpError(403, "Sekarang bukan jam jaga kamu", "OUTSIDE_SHIFT");
+      if (!shift) {
+        throw new HttpError(403, "Sekarang bukan jam jaga kamu atau jadwal belum diatur", "OUTSIDE_SHIFT");
       }
 
       // 3. Absen lama yang lupa check-out ditutup otomatis; kalau masih sah berjalan, tolak
@@ -86,17 +86,16 @@ export function attendanceRouter(db: Db, auth: Auth, now: () => Date) {
         }
         await db.attendance.update({ where: { id: open.id }, data: { checkOutAt: closeAt } });
       }
-      if (shift) {
-        const dup = await db.attendance.findFirst({ where: { userId, dateKey: t.dateKey, shiftId: shift.id } });
-        if (dup) throw new HttpError(409, "Kamu sudah absen untuk shift ini", "ALREADY_CHECKED_IN");
-      }
 
-      const status = shift && isLate(shift, t.minuteOfDay, config.SHIFT_LATE_GRACE_MINUTES) ? "LATE" : "ON_TIME";
+      const dup = await db.attendance.findFirst({ where: { userId, dateKey: t.dateKey, shiftId: shift.id } });
+      if (dup) throw new HttpError(409, "Kamu sudah absen untuk shift ini", "ALREADY_CHECKED_IN");
+
+      const status = isLate(shift, t.minuteOfDay, config.SHIFT_LATE_GRACE_MINUTES) ? "LATE" : "ON_TIME";
       const attendance = await db.attendance.create({
         data: {
           userId,
           dateKey: t.dateKey,
-          shiftId: shift?.id ?? null,
+          shiftId: shift.id,
           checkInAt: at,
           checkInLat: lat,
           checkInLng: lng,
@@ -107,7 +106,7 @@ export function attendanceRouter(db: Db, auth: Auth, now: () => Date) {
 
       res.status(201).json({
         attendance: { id: attendance.id, checkInAt: attendance.checkInAt, status },
-        shift: shift ? shiftView(shift) : null,
+        shift: shiftView(shift),
       });
     }),
   );
