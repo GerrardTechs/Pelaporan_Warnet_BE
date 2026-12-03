@@ -1,0 +1,224 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "rhel-openssl-3.0.x"] // rhel = lingkungan serverless Vercel
+}
+
+// DATABASE_URL: koneksi pooler (transaction mode) untuk aplikasi.
+// DIRECT_URL: koneksi langsung/session pooler untuk migrasi (prisma migrate).
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum Role {
+  STAFF
+  ADMIN
+}
+
+enum AttendanceStatus {
+  ON_TIME
+  LATE
+}
+
+enum LedgerReason {
+  REPORT // poin dari laporan kebersihan
+  REDEEM // poin dipakai menukar reward (negatif)
+  REFUND // penukaran dibatalkan, poin kembali
+  VOID // laporan dibatalkan admin, poin ditarik (negatif)
+  ADJUST // koreksi manual
+}
+
+enum RedemptionStatus {
+  PENDING
+  DONE
+  CANCELLED
+}
+
+enum RewardCategory {
+  KOMPUTER
+  PS4
+  JAJAN
+}
+
+model User {
+  id                 Int      @id @default(autoincrement())
+  username           String   @unique
+  displayName        String
+  passwordHash       String
+  role               Role     @default(STAFF)
+  mustChangePassword Boolean  @default(true)
+  active             Boolean  @default(true)
+  createdAt          DateTime @default(now())
+
+  shifts            Shift[]            @relation("ShiftOwner")
+  handoffFrom       Shift[]            @relation("ShiftHandoff")
+  attendances       Attendance[]
+  reports           CleaningReport[]
+  progress          TaskProgress[]
+  ledger            PointLedger[]
+  redemptions       Redemption[]
+  pushSubscriptions PushSubscription[]
+  notificationLogs  NotificationLog[]
+}
+
+// Jadwal jaga. dayOfWeek: 0 = Minggu ... 6 = Sabtu. Menit dihitung dari 00:00 (24:00 = 1440), zona WIB.
+model Shift {
+  id           Int     @id @default(autoincrement())
+  userId       Int
+  dayOfWeek    Int
+  startMinute  Int
+  endMinute    Int
+  isFrontGuard Boolean @default(true)
+  handoffToId  Int?
+
+  user      User              @relation("ShiftOwner", fields: [userId], references: [id])
+  handoffTo User?             @relation("ShiftHandoff", fields: [handoffToId], references: [id])
+  logs      NotificationLog[]
+
+  @@index([userId, dayOfWeek])
+}
+
+model Attendance {
+  id               Int              @id @default(autoincrement())
+  userId           Int
+  dateKey          String // YYYY-MM-DD (WIB), dipakai untuk hitung "absen berapa hari"
+  shiftId          Int?
+  checkInAt        DateTime         @default(now())
+  checkOutAt       DateTime?
+  checkInLat       Float?
+  checkInLng       Float?
+  checkInAccuracy  Float?
+  status           AttendanceStatus @default(ON_TIME)
+
+  user    User             @relation(fields: [userId], references: [id])
+  reports CleaningReport[]
+
+  @@index([userId, dateKey])
+}
+
+model TaskType {
+  id            Int     @id @default(autoincrement())
+  slug          String  @unique
+  name          String
+  allowsQuantity Boolean @default(false)
+  unitLabel     String?
+  qtyPerAward   Int // tiap kelipatan qty ini ...
+  pointsPerAward Int // ... dapat poin sebanyak ini
+  sortOrder     Int     @default(0)
+  active        Boolean @default(true)
+
+  reports  CleaningReport[]
+  progress TaskProgress[]
+}
+
+model CleaningReport {
+  id            Int      @id @default(autoincrement())
+  userId        Int
+  attendanceId  Int
+  taskTypeId    Int
+  quantity      Int      @default(1)
+  photoPath     String
+  lat           Float
+  lng           Float
+  accuracy      Float?
+  distanceM     Float?
+  pointsAwarded Int      @default(0)
+  capturedAt    DateTime @default(now()) // waktu server
+  voidedAt      DateTime? // diisi kalau laporan dibatalkan admin
+  voidReason    String?
+  voidedById    Int?
+
+  user       User       @relation(fields: [userId], references: [id])
+  attendance Attendance @relation(fields: [attendanceId], references: [id])
+  taskType   TaskType   @relation(fields: [taskTypeId], references: [id])
+
+  @@index([userId, capturedAt])
+}
+
+// Akumulasi jumlah pekerjaan per user per jenis tugas, untuk menghitung poin pecahan.
+model TaskProgress {
+  id         Int @id @default(autoincrement())
+  userId     Int
+  taskTypeId Int
+  totalQty   Int @default(0)
+
+  user     User     @relation(fields: [userId], references: [id])
+  taskType TaskType @relation(fields: [taskTypeId], references: [id])
+
+  @@unique([userId, taskTypeId])
+}
+
+// Saldo = SUM(delta). Tidak ada kolom saldo yang diubah-ubah.
+model PointLedger {
+  id        Int          @id @default(autoincrement())
+  userId    Int
+  delta     Int
+  reason    LedgerReason
+  refId     Int?
+  note      String?
+  createdAt DateTime     @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+}
+
+model Reward {
+  id         Int            @id @default(autoincrement())
+  code       String         @unique
+  category   RewardCategory
+  label      String
+  costPoints Int
+  sortOrder  Int            @default(0)
+  active     Boolean        @default(true)
+
+  redemptions Redemption[]
+}
+
+model Redemption {
+  id         Int              @id @default(autoincrement())
+  userId     Int
+  rewardId   Int
+  costPoints Int // salinan biaya saat ditukar
+  status     RedemptionStatus @default(PENDING)
+  createdAt  DateTime         @default(now())
+  resolvedAt DateTime?
+
+  user   User   @relation(fields: [userId], references: [id])
+  reward Reward @relation(fields: [rewardId], references: [id])
+}
+
+model SiteSetting {
+  id      Int    @id @default(1)
+  name    String
+  lat     Float?
+  lng     Float?
+  radiusM Int    @default(50)
+}
+
+model PushSubscription {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  device    String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+}
+
+model NotificationLog {
+  id       Int      @id @default(autoincrement())
+  userId   Int
+  shiftId  Int?
+  dateKey  String
+  type     String
+  sentAt   DateTime @default(now())
+
+  user  User   @relation(fields: [userId], references: [id])
+  shift Shift? @relation(fields: [shiftId], references: [id])
+
+  @@unique([userId, shiftId, dateKey, type])
+}
