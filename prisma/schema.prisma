@@ -83,7 +83,7 @@ model Attendance {
   id               Int              @id @default(autoincrement())
   userId           Int
   dateKey          String // YYYY-MM-DD (WIB), dipakai untuk hitung "absen berapa hari"
-  shiftId          Int?
+  shiftId          Int
   checkInAt        DateTime         @default(now())
   checkOutAt       DateTime?
   checkInLat       Float?
