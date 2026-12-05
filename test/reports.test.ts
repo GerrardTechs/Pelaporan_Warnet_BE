@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { after, before, beforeEach, describe, it } from "node:test";
+import { createFakeDb } from "../test-utils/fakeDb";
 
 process.env.NODE_ENV = "test";
-process.env.DATABASE_URL = "file:./test.db";
+process.env.DATABASE_URL = "postgresql://x:y@localhost:5432/z";
 process.env.JWT_SECRET = "x".repeat(40);
+process.env.REPORT_MIN_DURATION_SECONDS = "30";
+process.env.REPORT_OPEN_HOURS = "12";
 
 const wibAt = (hhmm: string, date = "2026-12-02") => new Date(`${date}T${hhmm}:00+07:00`); // Rabu
 
@@ -64,138 +68,74 @@ describe("fungsi murni", () => {
   });
 });
 
-describe("lapor kebersihan (tanpa database sungguhan)", () => {
+describe("lapor kebersihan dua tahap: foto sebelum dan sesudah (tanpa database sungguhan)", () => {
+  let clock = wibAt("20:00");
+  const { db, state } = createFakeDb(() => clock);
   let baseUrl = "";
   let baseUrlNoStorage = "";
   let close: () => void;
-  let clock = wibAt("20:00");
   const cookies: Record<string, string> = {};
 
-  // ---- state fake db ----
-  let reports: any[] = [];
-  let ledger: any[] = [];
-  let progress: any[] = [];
-  let attendances: any[] = [];
-  let failTx = false;
-  const site = { id: 1, name: "Warnet", lat: -5.4, lng: 105.26, radiusM: 50 };
-  const tasks = [
-    { id: 1, slug: "tempat-sampah", name: "Tempat sampah", allowsQuantity: false, qtyPerAward: 2, pointsPerAward: 1, active: true, sortOrder: 0 },
-    { id: 2, slug: "meja-komputer", name: "Meja komputer", allowsQuantity: true, qtyPerAward: 25, pointsPerAward: 5, active: true, sortOrder: 1 },
-    { id: 3, slug: "tempat-ps", name: "Tempat PS", allowsQuantity: false, qtyPerAward: 9, pointsPerAward: 3, active: true, sortOrder: 2 },
-    { id: 4, slug: "lama", name: "Tugas lama", allowsQuantity: false, qtyPerAward: 1, pointsPerAward: 1, active: false, sortOrder: 3 },
-  ];
-
-  // ---- storage di memori ----
   const files = new Map<string, Buffer>();
   let fileSeq = 0;
   const storage = {
-    save: async (data: Buffer, ext: string) => {
-      const key = `mem/${++fileSeq}.${ext}`;
-      files.set(key, data);
-      return key;
-    },
-    open: async (key: string) => {
-      const data = files.get(key);
-      return data ? { stream: Readable.from([data]), contentType: "image/jpeg", size: data.length } : null;
-    },
-    delete: async (key: string) => { files.delete(key); },
+    save: async (data: Buffer, ext: string) => { const k = `mem/${++fileSeq}.${ext}`; files.set(k, data); return k; },
+    open: async (k: string) => { const d = files.get(k); return d ? { stream: Readable.from([d]), contentType: "image/jpeg", size: d.length } : null; },
+    delete: async (k: string) => { files.delete(k); },
   };
 
-  const jpeg = (size = 2000) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(size, 7)]);
   const HERE = { lat: "-5.4", lng: "105.26", accuracy: "10" };
+  // Isi acak supaya tiap foto unik (server menolak foto yang dipakai ulang)
+  const jpeg = (size = 2000) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(size)]);
 
-  const send = (who: string, fields: Record<string, string>, photo: Buffer | null = jpeg(), url = baseUrl) => {
+  const post = (who: string, p: string, fields: Record<string, string>, photo: Buffer | null = jpeg(), url = baseUrl) => {
     const fd = new FormData();
     for (const [k, v] of Object.entries(fields)) fd.append(k, v);
     if (photo) fd.append("photo", new Blob([new Uint8Array(photo)], { type: "image/jpeg" }), "foto.jpg");
-    return fetch(url + "/reports", { method: "POST", headers: { cookie: cookies[who] ?? "" }, body: fd });
+    return fetch(url + p, { method: "POST", headers: { cookie: cookies[who] ?? "" }, body: fd });
   };
+  const start = (who: string, taskTypeId: number | string, extra: Record<string, string> = {}, photo?: Buffer | null) =>
+    post(who, "/reports", { taskTypeId: String(taskTypeId), ...HERE, ...extra }, photo);
+  const complete = (who: string, id: number, extra: Record<string, string> = {}, photo?: Buffer | null) =>
+    post(who, `/reports/${id}/complete`, { ...HERE, ...extra }, photo);
   const get = (who: string, p: string) => fetch(baseUrl + p, { headers: { cookie: cookies[who] ?? "" } });
-  const advance = (seconds = 60) => { clock = new Date(clock.getTime() + seconds * 1000); };
+  const del = (who: string, p: string) => fetch(baseUrl + p, { method: "DELETE", headers: { cookie: cookies[who] ?? "" } });
+  const advance = (seconds = 31) => { clock = new Date(clock.getTime() + seconds * 1000); };
+
+  // mulai -> tunggu -> selesai
+  const finish = async (who: string, taskTypeId: number, extra: Record<string, string> = {}) => {
+    const s = await start(who, taskTypeId);
+    assert.equal(s.status, 201, `start gagal: ${await s.clone().text()}`);
+    const id = (await s.json()).report.id as number;
+    advance();
+    const c = await complete(who, id, extra);
+    return { id, res: c };
+  };
+  const balanceOf = (userId: number) => state.ledger.filter((l) => l.userId === userId).reduce((s, l) => s + l.delta, 0);
 
   before(async () => {
     const { hashPassword } = await import("../src/auth/password");
     const { createApp } = await import("../src/app");
-
     const pw = await hashPassword("password123");
     const mk = (id: number, username: string, role = "STAFF") => ({
       id, username, displayName: username, passwordHash: pw, role, mustChangePassword: false, active: true,
     });
-    const users = [mk(1, "fafa"), mk(2, "xiuxiu"), mk(3, "admin", "ADMIN")];
-    const shifts = Array.from({ length: 7 }, (_, d) => ({
+    state.users = [mk(1, "fafa"), mk(2, "xiuxiu"), mk(3, "admin", "ADMIN")];
+    state.shifts = Array.from({ length: 7 }, (_, d) => ({
       id: 100 + d, userId: 1, dayOfWeek: d, startMinute: 1170, endMinute: 1320, isFrontGuard: true,
     }));
-
-    const matches = (row: any, where: any = {}) =>
-      Object.entries(where).every(([k, v]: [string, any]) => {
-        if (v !== null && typeof v === "object" && !(v instanceof Date)) {
-          return Object.entries(v).every(([op, val]: [string, any]) =>
-            op === "in" ? val.includes(row[k]) : op === "gte" ? row[k] >= val : op === "gt" ? row[k] > val : op === "lt" ? row[k] < val
-              : op === "startsWith" ? String(row[k]).startsWith(val) : false);
-        }
-        return row[k] === v;
-      });
-    const pick = (row: any, select?: any) =>
-      select ? Object.fromEntries(Object.keys(select).map((k) => [k, row[k]])) : { ...row };
-    const withRelations = (r: any) => ({
-      ...r,
-      taskType: { name: tasks.find((t) => t.id === r.taskTypeId)!.name },
-      user: { displayName: users.find((u) => u.id === r.userId)!.displayName },
-    });
-
-    const db: any = {
-      user: { findUnique: async ({ where, select }: any) => {
-        const u = users.find((x) => (where.id !== undefined ? x.id === where.id : x.username === where.username));
-        return u ? pick(u, select) : null;
-      } },
-      siteSetting: { findUnique: async () => site },
-      shift: { findMany: async ({ where }: any) => shifts.filter((s) => matches(s, where)) },
-      attendance: { findFirst: async ({ where }: any) => [...attendances].reverse().find((a) => matches(a, where)) ?? null },
-      taskType: {
-        findUnique: async ({ where }: any) => tasks.find((t) => t.id === where.id) ?? null,
-        findMany: async ({ where }: any) => tasks.filter((t) => matches(t, where)),
-      },
-      taskProgress: {
-        findMany: async ({ where }: any) => progress.filter((p) => matches(p, where)),
-        upsert: async ({ where, create, update }: any) => {
-          const { userId, taskTypeId } = where.userId_taskTypeId;
-          const found = progress.find((p) => p.userId === userId && p.taskTypeId === taskTypeId);
-          if (found) { found.totalQty += update.totalQty.increment; return { ...found }; }
-          const row = { id: progress.length + 1, ...create };
-          progress.push(row);
-          return { ...row };
-        },
-      },
-      cleaningReport: {
-        create: async ({ data }: any) => { const row = { id: reports.length + 1, ...data }; reports.push(row); return row; },
-        findFirst: async ({ where }: any) => reports.find((r) => matches(r, where)) ?? null,
-        findUnique: async ({ where, select }: any) => {
-          const r = reports.find((x) => x.id === where.id);
-          return r ? pick(r, select) : null;
-        },
-        findMany: async ({ where, take }: any) =>
-          reports.filter((r) => matches(r, where)).sort((a, b) => b.id - a.id).slice(0, take).map(withRelations),
-      },
-      pointLedger: {
-        create: async ({ data }: any) => { const row = { id: ledger.length + 1, createdAt: clock, ...data }; ledger.push(row); return row; },
-        aggregate: async ({ where }: any) => {
-          const rows = ledger.filter((l) => matches(l, where));
-          return { _sum: { delta: rows.length ? rows.reduce((s, l) => s + l.delta, 0) : null } };
-        },
-      },
-      $transaction: async (fn: any) => {
-        if (failTx) { failTx = false; throw new Error("boom"); }
-        return fn(db);
-      },
-    };
-
-    const a = createApp({ db, loginMaxAttempts: 50, now: () => clock, storage }).listen(0);
-    const b = createApp({ db, loginMaxAttempts: 50, now: () => clock, storage: null }).listen(0);
+    state.tasks = [
+      { id: 1, slug: "tempat-sampah", name: "Tempat sampah", allowsQuantity: false, qtyPerAward: 2, pointsPerAward: 1, active: true, sortOrder: 0 },
+      { id: 2, slug: "meja-komputer", name: "Meja komputer", allowsQuantity: true, qtyPerAward: 25, pointsPerAward: 5, active: true, sortOrder: 1 },
+      { id: 3, slug: "tempat-ps", name: "Tempat PS", allowsQuantity: false, qtyPerAward: 9, pointsPerAward: 3, active: true, sortOrder: 2 },
+      { id: 4, slug: "lama", name: "Tugas lama", allowsQuantity: false, qtyPerAward: 1, pointsPerAward: 1, active: false, sortOrder: 3 },
+    ];
+    const a = createApp({ db, loginMaxAttempts: 100, now: () => clock, storage }).listen(0);
+    const b = createApp({ db, loginMaxAttempts: 100, now: () => clock, storage: null }).listen(0);
     baseUrl = `http://127.0.0.1:${(a.address() as AddressInfo).port}`;
     baseUrlNoStorage = `http://127.0.0.1:${(b.address() as AddressInfo).port}`;
     close = () => { a.close(); b.close(); };
-
-    for (const u of users) {
+    for (const u of state.users) {
       for (const [url, suffix] of [[baseUrl, ""], [baseUrlNoStorage, ":nostorage"]] as const) {
         const res = await fetch(url + "/auth/login", {
           method: "POST",
@@ -208,174 +148,292 @@ describe("lapor kebersihan (tanpa database sungguhan)", () => {
   });
   after(() => close());
   beforeEach(() => {
-    reports = []; ledger = []; progress = []; files.clear(); fileSeq = 0; failTx = false;
+    state.reports = []; state.progress = []; state.ledger = []; state.txError = null;
+    files.clear(); fileSeq = 0;
     clock = wibAt("20:00");
-    attendances = [
+    state.attendances = [
       { id: 1, userId: 1, dateKey: "2026-12-02", shiftId: 103, checkInAt: wibAt("19:35"), checkOutAt: null },
       { id: 2, userId: 2, dateKey: "2026-12-02", shiftId: null, checkInAt: wibAt("09:00"), checkOutAt: null },
     ];
   });
 
-  it("wajib login; wajib sudah absen", async () => {
-    assert.equal((await send("nobody", { taskTypeId: "1", ...HERE })).status, 401);
-    const res = await send("admin", { taskTypeId: "1", ...HERE }); // admin tidak punya absen
-    assert.equal(res.status, 403);
-    assert.equal((await res.json()).code, "NOT_CHECKED_IN");
+  // ---------------- tahap 1: mulai ----------------
+  it("mulai: wajib login dan sudah absen; shift yang sudah lewat tidak bisa", async () => {
+    assert.equal((await start("nobody", 1)).status, 401);
+    const noAtt = await start("admin", 1); // admin tidak punya absen
+    assert.equal(noAtt.status, 403);
+    assert.equal((await noAtt.json()).code, "NOT_CHECKED_IN");
+
+    clock = wibAt("22:30"); // shift Fafa 19:30-22:00 sudah lewat
+    const late = await start("fafa", 1);
+    assert.equal(late.status, 403);
+    assert.equal((await late.json()).code, "NOT_CHECKED_IN");
     assert.equal(files.size, 0);
   });
 
-  it("shift sudah lewat (lupa check-out) -> tidak bisa lapor", async () => {
-    clock = wibAt("22:30");
-    const res = await send("fafa", { taskTypeId: "1", ...HERE });
-    assert.equal(res.status, 403);
-    assert.equal((await res.json()).code, "NOT_CHECKED_IN");
+  it("mulai: foto sebelum tersimpan, laporan IN_PROGRESS, belum ada poin", async () => {
+    const res = await start("fafa", 1);
+    assert.equal(res.status, 201);
+    const body = await res.json();
+    assert.equal(body.report.status, "IN_PROGRESS");
+    assert.equal(files.size, 1);
+    const row = state.reports[0];
+    assert.equal(row.status, "IN_PROGRESS");
+    assert.equal(row.attendanceId, 1);
+    assert.equal(row.distanceM, 0);
+    assert.ok(row.photoBeforeSha);
+    assert.equal(row.photoAfterPath, null);
+    assert.equal(state.ledger.length, 0);
+  });
+
+  it("mulai: satu laporan terbuka per jenis tugas; jenis lain boleh", async () => {
+    assert.equal((await start("fafa", 1)).status, 201);
+    const dup = await start("fafa", 1);
+    assert.equal(dup.status, 409);
+    assert.equal((await dup.json()).code, "OPEN_REPORT_EXISTS");
+    assert.equal((await start("fafa", 3)).status, 201);
+    assert.equal(files.size, 2); // percobaan kedua tidak meninggalkan foto
+  });
+
+  it("mulai: geofence, akurasi, foto tidak valid, jenis tidak ada/nonaktif", async () => {
+    const far = await start("fafa", 1, { lat: "-5.401" });
+    assert.equal(far.status, 403);
+    assert.equal((await far.json()).code, "OUTSIDE_GEOFENCE");
+    assert.equal((await start("fafa", 1, { accuracy: "90" })).status, 422);
+
+    const notImage = await start("fafa", 1, {}, Buffer.from("<?php evil(); ?>"));
+    assert.equal(notImage.status, 400);
+    assert.equal((await notImage.json()).code, "INVALID_IMAGE");
+    const none = await start("fafa", 1, {}, null);
+    assert.equal((await none.json()).code, "PHOTO_REQUIRED");
+    assert.equal((await start("fafa", 1, {}, jpeg(5 * 1024 * 1024))).status, 413);
+    assert.equal((await start("fafa", "abc")).status, 400);
+    assert.equal((await start("fafa", 99)).status, 404);
+    assert.equal((await start("fafa", 4)).status, 404);
+    assert.equal(files.size, 0);
+    assert.equal(state.reports.length, 0);
+  });
+
+  it("mulai: foto yang sama persis tidak boleh dipakai ulang", async () => {
+    const same = jpeg();
+    assert.equal((await start("fafa", 1, {}, same)).status, 201);
+    const reuse = await start("xiuxiu", 1, {}, same); // user lain pun tidak boleh
+    assert.equal(reuse.status, 400);
+    assert.equal((await reuse.json()).code, "PHOTO_REUSED");
+  });
+
+  // ---------------- tahap 2: selesai ----------------
+  it("selesai: terlalu cepat -> 429; setelah jeda -> poin diberikan", async () => {
+    const id = (await (await start("fafa", 3)).json()).report.id;
+    advance(5);
+    const fast = await complete("fafa", id);
+    assert.equal(fast.status, 429);
+    assert.equal((await fast.json()).code, "TOO_FAST");
+    assert.equal(state.reports[0].status, "IN_PROGRESS");
+    assert.equal(files.size, 1); // foto sesudah yang ditolak tidak tersimpan
+
+    advance(30);
+    const ok = await complete("fafa", id);
+    assert.equal(ok.status, 200);
+    const body = await ok.json();
+    assert.equal(body.report.status, "COMPLETED");
+    assert.equal(body.report.durationSeconds, 35);
+    assert.equal(body.report.pointsAwarded, 0); // PS: 1 dari 9
+    assert.deepEqual(body.progress, { totalQty: 1, qtyPerAward: 9, remainder: 1, untilNext: 8 });
+    assert.equal(files.size, 2);
+    const row = state.reports[0];
+    assert.equal(row.status, "COMPLETED");
+    assert.ok(row.photoAfterPath && row.afterDistanceM === 0 && row.completedAt);
   });
 
   it("sampah: laporan ke-1 belum dapat poin, ke-2 dapat 1 poin", async () => {
-    const first = await send("fafa", { taskTypeId: "1", ...HERE });
-    assert.equal(first.status, 201);
-    const a = await first.json();
+    const a = await (await (await finish("fafa", 1)).res).json();
     assert.equal(a.report.pointsAwarded, 0);
-    assert.deepEqual(a.progress, { totalQty: 1, qtyPerAward: 2, remainder: 1, untilNext: 1 });
     assert.equal(a.balance, 0);
-    assert.equal(files.size, 1);
-    assert.equal(reports[0].attendanceId, 1);
-    assert.equal(reports[0].distanceM, 0);
-
-    advance();
-    const b = await (await send("fafa", { taskTypeId: "1", ...HERE })).json();
+    const b = await (await finish("fafa", 1)).res.json();
     assert.equal(b.report.pointsAwarded, 1);
     assert.equal(b.balance, 1);
-    assert.equal(ledger.length, 1);
-    assert.equal(ledger[0].reason, "REPORT");
+    assert.deepEqual([state.ledger[0].reason, state.ledger[0].delta], ["REPORT", 1]);
   });
 
-  it("meja komputer: 25 unit = 5 poin; jumlah akumulatif antar laporan", async () => {
-    const big = await (await send("fafa", { taskTypeId: "2", quantity: "25", ...HERE })).json();
-    assert.equal(big.report.pointsAwarded, 5);
+  it("meja komputer: jumlah wajib; 25 unit = 5 poin; akumulatif antar laporan", async () => {
+    const id = (await (await start("fafa", 2)).json()).report.id;
     advance();
-    const ten = await (await send("fafa", { taskTypeId: "2", quantity: "10", ...HERE })).json();
+    const noQty = await complete("fafa", id);
+    assert.equal(noQty.status, 400);
+    assert.equal((await noQty.json()).code, "QUANTITY_REQUIRED");
+    assert.equal((await complete("fafa", id, { quantity: "0" })).status, 400);
+    const ok = await (await complete("fafa", id, { quantity: "25" })).json();
+    assert.equal(ok.report.pointsAwarded, 5);
+
+    const ten = await (await finish("fafa", 2, { quantity: "10" })).res.json();
     assert.equal(ten.report.pointsAwarded, 0);
-    assert.equal(ten.progress.remainder, 10);
-    advance();
-    const fifteen = await (await send("fafa", { taskTypeId: "2", quantity: "15", ...HERE })).json();
+    const fifteen = await (await finish("fafa", 2, { quantity: "15" })).res.json();
     assert.equal(fifteen.report.pointsAwarded, 5);
     assert.equal(fifteen.balance, 10);
   });
 
   it("jumlah tidak dipakai untuk tugas tanpa jumlah", async () => {
-    const res = await send("fafa", { taskTypeId: "1", quantity: "3", ...HERE });
+    const id = (await (await start("fafa", 1)).json()).report.id;
+    advance();
+    const res = await complete("fafa", id, { quantity: "3" });
     assert.equal(res.status, 400);
     assert.equal((await res.json()).code, "QUANTITY_NOT_ALLOWED");
-    assert.equal(files.size, 0);
+    assert.equal((await complete("fafa", id, { quantity: "1" })).status, 200); // 1 boleh
   });
 
-  it("geofence: terlalu jauh 403, akurasi buruk 422; foto tidak tersimpan", async () => {
-    const far = await send("fafa", { taskTypeId: "1", lat: "-5.401", lng: "105.26", accuracy: "10" });
+  it("selesai: foto sesudah sama dengan sebelum / dipakai ulang / tidak valid / lokasi jauh -> ditolak", async () => {
+    const before = jpeg();
+    const id = (await (await start("fafa", 1, {}, before)).json()).report.id;
+    advance();
+
+    const same = await complete("fafa", id, {}, before);
+    assert.equal(same.status, 400);
+    assert.equal((await same.json()).code, "SAME_PHOTO");
+
+    const old = jpeg();
+    await start("xiuxiu", 3, {}, old); // foto milik laporan lain
+    const reuse = await complete("fafa", id, {}, old);
+    assert.equal((await reuse.json()).code, "PHOTO_REUSED");
+
+    assert.equal((await complete("fafa", id, {}, Buffer.from("bukan gambar"))).status, 400);
+    assert.equal((await complete("fafa", id, {}, null)).status, 400);
+    const far = await complete("fafa", id, { lat: "-5.401" });
     assert.equal(far.status, 403);
-    assert.equal((await far.json()).code, "OUTSIDE_GEOFENCE");
-    const bad = await send("fafa", { taskTypeId: "1", ...HERE, accuracy: "90" });
-    assert.equal(bad.status, 422);
-    assert.equal(files.size, 0);
-    assert.equal(reports.length, 0);
+    assert.equal((await complete("fafa", id, { accuracy: "90" })).status, 422);
+
+    assert.equal(state.reports.find((r) => r.id === id)!.status, "IN_PROGRESS"); // tetap bisa diselesaikan
+    assert.equal(files.size, 2); // hanya dua foto "sebelum"
+    assert.equal((await complete("fafa", id)).status, 200);
   });
 
-  it("validasi foto dan input", async () => {
-    const text = await fetch(baseUrl + "/reports", {
-      method: "POST",
-      headers: { cookie: cookies.fafa },
-      body: (() => {
-        const fd = new FormData();
-        for (const [k, v] of Object.entries({ taskTypeId: "1", ...HERE })) fd.append(k, v);
-        fd.append("photo", new Blob(["<?php evil(); ?>"], { type: "image/jpeg" }), "foto.jpg");
-        return fd;
-      })(),
-    });
-    assert.equal(text.status, 400);
-    assert.equal((await text.json()).code, "INVALID_IMAGE");
-
-    const none = await send("fafa", { taskTypeId: "1", ...HERE }, null);
-    assert.equal(none.status, 400);
-    assert.equal((await none.json()).code, "PHOTO_REQUIRED");
-
-    const huge = await send("fafa", { taskTypeId: "1", ...HERE }, jpeg(9 * 1024 * 1024));
-    assert.equal(huge.status, 413);
-
-    assert.equal((await send("fafa", { taskTypeId: "abc", ...HERE })).status, 400);
-    assert.equal(files.size, 0);
+  it("selesai: milik orang lain 404; dua kali 409; id tidak valid 404", async () => {
+    const id = (await (await start("fafa", 1)).json()).report.id;
+    advance();
+    assert.equal((await complete("xiuxiu", id)).status, 404);
+    assert.equal((await complete("admin", id)).status, 404);
+    assert.equal((await complete("fafa", id)).status, 200);
+    const again = await complete("fafa", id);
+    assert.equal(again.status, 409);
+    assert.equal((await again.json()).code, "ALREADY_COMPLETED");
+    assert.equal((await complete("fafa", 999)).status, 404);
+    assert.equal((await post("fafa", "/reports/abc/complete", HERE, jpeg())).status, 404);
+    assert.equal(state.ledger.length, 0); // sampah baru 1 dari 2, tidak ada entri ganda
   });
 
-  it("jenis tugas tidak ada / nonaktif -> 404; kirim berulang cepat -> 429", async () => {
-    assert.equal((await send("fafa", { taskTypeId: "99", ...HERE })).status, 404);
-    assert.equal((await send("fafa", { taskTypeId: "4", ...HERE })).status, 404);
+  it("laporan kedaluwarsa: tidak bisa diselesaikan, dan dibuang otomatis saat mulai lagi", async () => {
+    const id = (await (await start("fafa", 1)).json()).report.id;
+    const oldKey = state.reports[0].photoBeforePath;
+    clock = new Date(clock.getTime() + 13 * 3_600_000);
+    state.attendances[0].dateKey = "2026-12-03";
+    state.attendances[0].shiftId = null; // absen "hari ini" tanpa batas shift, hanya untuk menguji kedaluwarsa
 
-    assert.equal((await send("fafa", { taskTypeId: "3", ...HERE })).status, 201);
-    const dup = await send("fafa", { taskTypeId: "3", ...HERE });
-    assert.equal(dup.status, 429);
-    assert.equal((await dup.json()).code, "TOO_FAST");
-    assert.equal((await send("fafa", { taskTypeId: "1", ...HERE })).status, 201); // jenis lain tidak terblokir
+    const expired = await complete("fafa", id);
+    assert.equal(expired.status, 410);
+    assert.equal((await expired.json()).code, "REPORT_EXPIRED");
+
+    const fresh = await start("fafa", 1);
+    assert.equal(fresh.status, 201);
+    assert.equal(state.reports.length, 1);
+    assert.notEqual(state.reports[0].id, id); // laporan baru, id tidak dipakai ulang
+    assert.equal(files.has(oldKey), false); // foto lama ikut dibuang
   });
 
-  it("transaksi gagal -> foto dibuang, tidak ada data setengah jadi", async () => {
-    failTx = true;
-    const res = await send("fafa", { taskTypeId: "1", ...HERE });
-    assert.equal(res.status, 500);
+  it("transaksi gagal saat selesai -> foto sesudah dibuang, laporan tetap bisa diselesaikan", async () => {
+    const id = (await (await start("fafa", 1)).json()).report.id;
+    advance();
+    state.txError = new Error("boom");
+    assert.equal((await complete("fafa", id)).status, 500);
+    assert.equal(files.size, 1);
+    assert.equal(state.reports[0].status, "IN_PROGRESS");
+    assert.equal((await complete("fafa", id)).status, 200);
+  });
+
+  // ---------------- batalkan laporan terbuka ----------------
+  it("batalkan laporan yang belum selesai: milik sendiri saja; yang selesai tidak bisa", async () => {
+    const id = (await (await start("fafa", 1)).json()).report.id;
+    assert.equal((await del("xiuxiu", `/reports/${id}`)).status, 404);
+    assert.equal((await del("fafa", `/reports/${id}`)).status, 200);
+    assert.equal(state.reports.length, 0);
     assert.equal(files.size, 0);
-    assert.equal(reports.length, 0);
-    assert.equal(ledger.length, 0);
+
+    const done = await finish("fafa", 3);
+    assert.equal(done.res.status, 200);
+    const refuse = await del("fafa", `/reports/${done.id}`);
+    assert.equal(refuse.status, 409);
+    assert.equal((await refuse.json()).code, "NOT_IN_PROGRESS");
+    assert.equal(state.reports.length, 1);
+    assert.equal((await start("fafa", 3)).status, 201); // setelah selesai, boleh mulai lagi
   });
 
   it("server tanpa storage -> 503", async () => {
-    const res = await send("fafa:nostorage", { taskTypeId: "1", ...HERE }, jpeg(), baseUrlNoStorage);
+    const res = await post("fafa:nostorage", "/reports", { taskTypeId: "1", ...HERE }, jpeg(), baseUrlNoStorage);
     assert.equal(res.status, 503);
     assert.equal((await res.json()).code, "STORAGE_DISABLED");
   });
 
-  it("riwayat: staf hanya miliknya, admin semua, paginasi kursor", async () => {
-    await send("fafa", { taskTypeId: "1", ...HERE });
-    await send("xiuxiu", { taskTypeId: "1", ...HERE });
-    advance();
-    await send("fafa", { taskTypeId: "3", ...HERE });
+  // ---------------- riwayat dan foto ----------------
+  it("riwayat: status, URL foto sebelum/sesudah, filter, hak akses, paginasi", async () => {
+    await finish("fafa", 1);
+    await finish("xiuxiu", 1);
+    await start("fafa", 3); // masih terbuka
 
     const mine = await (await get("fafa", "/reports")).json();
     assert.equal(mine.items.length, 2);
-    assert.ok(mine.items.every((i: any) => i.user === "fafa"));
-    assert.match(mine.items[0].photoUrl, /^\/reports\/\d+\/photo$/);
+    const open = mine.items.find((i: any) => i.status === "IN_PROGRESS");
+    assert.equal(open.photoAfterUrl, null);
+    assert.equal(open.after, null);
+    assert.match(open.photoBeforeUrl, /^\/reports\/\d+\/photo\/before$/);
+    const done = mine.items.find((i: any) => i.status === "COMPLETED");
+    assert.match(done.photoAfterUrl, /^\/reports\/\d+\/photo\/after$/);
+    assert.equal(done.durationSeconds, 31);
+    assert.equal(done.after.distanceM, 0);
 
+    const onlyOpen = await (await get("fafa", "/reports?status=IN_PROGRESS")).json();
+    assert.deepEqual(onlyOpen.items.map((i: any) => i.task), ["Tempat PS"]);
     assert.equal((await get("fafa", "/reports?userId=2")).status, 403);
 
     const all = await (await get("admin", "/reports")).json();
     assert.equal(all.items.length, 3);
-    const onlyXiu = await (await get("admin", "/reports?userId=2")).json();
-    assert.deepEqual(onlyXiu.items.map((i: any) => i.user), ["xiuxiu"]);
+    assert.equal((await (await get("admin", "/reports?userId=2")).json()).items.length, 1);
+    assert.equal((await get("fafa", "/reports?status=APA")).status, 400);
 
     const p1 = await (await get("admin", "/reports?limit=2")).json();
-    assert.equal(p1.items.length, 2);
     assert.ok(p1.nextCursor);
     const p2 = await (await get("admin", `/reports?limit=2&cursor=${p1.nextCursor}`)).json();
     assert.equal(p2.items.length, 1);
     assert.equal(p2.nextCursor, null);
   });
 
-  it("foto: hanya pemilik dan admin; header aman untuk <img> lintas origin dev", async () => {
-    await send("fafa", { taskTypeId: "1", ...HERE }, jpeg(1234));
-    const owner = await get("fafa", "/reports/1/photo");
-    assert.equal(owner.status, 200);
-    assert.equal(owner.headers.get("content-type"), "image/jpeg");
-    assert.equal(owner.headers.get("cross-origin-resource-policy"), "same-site");
-    assert.equal((await owner.arrayBuffer()).byteLength, 1234 + 4);
+  it("foto: sebelum tersedia sejak mulai, sesudah baru setelah selesai; hanya pemilik dan admin", async () => {
+    const beforeBytes = jpeg(1234);
+    const id = (await (await start("fafa", 1, {}, beforeBytes)).json()).report.id;
 
-    assert.equal((await get("admin", "/reports/1/photo")).status, 200);
-    assert.equal((await get("xiuxiu", "/reports/1/photo")).status, 404);
-    assert.equal((await get("fafa", "/reports/999/photo")).status, 404);
-    assert.equal((await get("fafa", "/reports/abc/photo")).status, 404);
-    assert.equal((await get("nobody", "/reports/1/photo")).status, 401);
+    const b = await get("fafa", `/reports/${id}/photo/before`);
+    assert.equal(b.status, 200);
+    assert.equal(b.headers.get("content-type"), "image/jpeg");
+    assert.equal(b.headers.get("cross-origin-resource-policy"), "same-site");
+    assert.deepEqual(Buffer.from(await b.arrayBuffer()), beforeBytes);
+    assert.equal((await get("fafa", `/reports/${id}/photo/after`)).status, 404); // belum selesai
+
+    advance();
+    const afterBytes = jpeg(777);
+    assert.equal((await complete("fafa", id, {}, afterBytes)).status, 200);
+    const a = await get("fafa", `/reports/${id}/photo/after`);
+    assert.equal(a.status, 200);
+    assert.deepEqual(Buffer.from(await a.arrayBuffer()), afterBytes);
+
+    assert.equal((await get("admin", `/reports/${id}/photo/after`)).status, 200);
+    assert.equal((await get("xiuxiu", `/reports/${id}/photo/before`)).status, 404);
+    assert.equal((await get("fafa", `/reports/${id}/photo/tengah`)).status, 404);
+    assert.equal((await get("fafa", "/reports/999/photo/before")).status, 404);
+    assert.equal((await get("fafa", "/reports/abc/photo/before")).status, 404);
+    assert.equal((await get("nobody", `/reports/${id}/photo/before`)).status, 401);
   });
 
   it("ringkasan poin: saldo, perolehan bulan ini, progres per tugas", async () => {
-    await send("fafa", { taskTypeId: "2", quantity: "30", ...HERE }); // 5 poin, sisa 5
-    advance();
-    await send("fafa", { taskTypeId: "1", ...HERE }); // sisa 1/2
+    await finish("fafa", 2, { quantity: "30" }); // 5 poin, sisa 5
+    await finish("fafa", 1); // sisa 1/2
     const s = await (await get("fafa", "/points/summary")).json();
     assert.equal(s.balance, 5);
     assert.equal(s.earnedThisMonth, 5);
@@ -384,8 +442,7 @@ describe("lapor kebersihan (tanpa database sungguhan)", () => {
     const sampah = s.progress.find((p: any) => p.taskTypeId === 1);
     assert.deepEqual([sampah.remainder, sampah.untilNext], [1, 1]);
     assert.equal(s.progress.length, 3); // tugas nonaktif tidak ikut
-
-    const other = await (await get("xiuxiu", "/points/summary")).json();
-    assert.equal(other.balance, 0);
+    assert.equal((await (await get("xiuxiu", "/points/summary")).json()).balance, 0);
+    assert.equal(balanceOf(1), 5);
   });
 });

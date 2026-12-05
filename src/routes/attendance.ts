@@ -86,7 +86,6 @@ export function attendanceRouter(db: Db, auth: Auth, now: () => Date) {
         }
         await db.attendance.update({ where: { id: open.id }, data: { checkOutAt: closeAt } });
       }
-
       const dup = await db.attendance.findFirst({ where: { userId, dateKey: t.dateKey, shiftId: shift.id } });
       if (dup) throw new HttpError(409, "Kamu sudah absen untuk shift ini", "ALREADY_CHECKED_IN");
 

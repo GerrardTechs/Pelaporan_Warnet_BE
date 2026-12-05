@@ -35,6 +35,11 @@ enum RedemptionStatus {
   CANCELLED
 }
 
+enum ReportStatus {
+  IN_PROGRESS // foto sebelum sudah diambil, belum selesai
+  COMPLETED // foto sesudah sudah diambil, poin sudah diberikan
+}
+
 enum RewardCategory {
   KOMPUTER
   PS4
@@ -83,7 +88,7 @@ model Attendance {
   id               Int              @id @default(autoincrement())
   userId           Int
   dateKey          String // YYYY-MM-DD (WIB), dipakai untuk hitung "absen berapa hari"
-  shiftId          Int
+  shiftId          Int?
   checkInAt        DateTime         @default(now())
   checkOutAt       DateTime?
   checkInLat       Float?
@@ -112,19 +117,35 @@ model TaskType {
   progress TaskProgress[]
 }
 
+// Laporan dua tahap: mulai (foto SEBELUM) lalu selesai (foto SESUDAH). Poin hanya diberikan saat selesai.
+// Kolom lat/lng/accuracy/distanceM/capturedAt adalah lokasi dan waktu (server) saat foto SEBELUM.
 model CleaningReport {
-  id            Int      @id @default(autoincrement())
-  userId        Int
-  attendanceId  Int
-  taskTypeId    Int
-  quantity      Int      @default(1)
-  photoPath     String
-  lat           Float
-  lng           Float
-  accuracy      Float?
-  distanceM     Float?
-  pointsAwarded Int      @default(0)
-  capturedAt    DateTime @default(now()) // waktu server
+  id           Int          @id @default(autoincrement())
+  userId       Int
+  attendanceId Int
+  taskTypeId   Int
+  quantity     Int          @default(1) // diisi saat selesai
+  status       ReportStatus @default(COMPLETED) // baris lama (satu foto) dianggap selesai
+
+  // Foto sebelum. Kolom DB tetap bernama "photoPath" supaya data lama aman.
+  photoBeforePath String  @map("photoPath")
+  photoBeforeSha  String? // SHA-256 isi file, untuk mendeteksi foto yang dipakai ulang
+  lat             Float
+  lng             Float
+  accuracy        Float?
+  distanceM       Float?
+  capturedAt      DateTime @default(now())
+
+  // Foto sesudah
+  photoAfterPath     String?
+  photoAfterSha      String?
+  afterLat           Float?
+  afterLng           Float?
+  afterAccuracy      Float?
+  afterDistanceM     Float?
+  completedAt        DateTime?
+
+  pointsAwarded Int       @default(0)
   voidedAt      DateTime? // diisi kalau laporan dibatalkan admin
   voidReason    String?
   voidedById    Int?
@@ -134,6 +155,9 @@ model CleaningReport {
   taskType   TaskType   @relation(fields: [taskTypeId], references: [id])
 
   @@index([userId, capturedAt])
+  @@index([userId, status])
+  @@index([photoBeforeSha])
+  @@index([photoAfterSha])
 }
 
 // Akumulasi jumlah pekerjaan per user per jenis tugas, untuk menghitung poin pecahan.

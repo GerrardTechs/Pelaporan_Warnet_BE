@@ -183,11 +183,12 @@ describe("absen + geofence + admin site (tanpa database sungguhan)", () => {
     assert.equal((await checkIn("fafa")).status, 409);
   });
 
-  it("user tanpa jadwal (Erin) bisa absen kapan saja, tanpa shift", async () => {
+  it("user tanpa jadwal (Erin) tidak bisa absen sampai punya shift", async () => {
     clock = wibAt("03:00");
     const res = await checkIn("erin");
-    assert.equal(res.status, 201);
-    assert.equal((await res.json()).shift, null);
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).code, "OUTSIDE_SHIFT");
+    assert.equal(attendances.length, 0);
   });
 
   it("lupa check-out shift pagi: ditutup otomatis di jam selesai shift saat absen shift malam", async () => {

@@ -22,7 +22,10 @@ const schema = z.object({
   // Pemicu notifikasi dari luar (serverless tidak punya proses yang hidup terus)
   CRON_SECRET: z.string().min(16, "CRON_SECRET minimal 16 karakter").optional().or(z.literal("").transform(() => undefined)),
   NOTIFY_CATCHUP_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
-  REPORT_COOLDOWN_SECONDS: z.coerce.number().int().min(0).default(30), // jeda minimal untuk jenis tugas yang sama
+  // Jeda minimal antara foto sebelum dan sesudah (cegah pasangan foto palsu yang dikirim beruntun)
+  REPORT_MIN_DURATION_SECONDS: z.coerce.number().int().min(0).default(30),
+  // Laporan yang belum diselesaikan lebih lama dari ini dianggap kedaluwarsa
+  REPORT_OPEN_HOURS: z.coerce.number().positive().default(12),
   // Geofence & absen
   GEO_MAX_ACCURACY_M: z.coerce.number().positive().default(50), // tolak kalau akurasi GPS lebih buruk dari ini
   SHIFT_EARLY_MINUTES: z.coerce.number().int().min(0).default(30), // boleh absen sekian menit sebelum shift

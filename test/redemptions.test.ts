@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { createFakeDb } from "../test-utils/fakeDb";
 
 process.env.NODE_ENV = "test";
-process.env.DATABASE_URL = "file:./test.db";
+process.env.DATABASE_URL = "postgresql://x:y@localhost:5432/z";
+process.env.REPORT_MIN_DURATION_SECONDS = "0";
 process.env.JWT_SECRET = "x".repeat(40);
 
 const wibAt = (hhmm: string, date = "2026-12-02") => new Date(`${date}T${hhmm}:00+07:00`);
@@ -39,11 +41,23 @@ describe("leaderboard, tukar poin, dan pembatalan laporan (tanpa database sunggu
       headers: { "content-type": "application/json", cookie: cookies[who] ?? "" },
       body: json === undefined ? undefined : JSON.stringify(json),
     });
-  const report = (who: string, taskTypeId: string, extra: Record<string, string> = {}) => {
+  // Laporan dua tahap (jeda minimal 0 detik di tes ini). Mengembalikan respons tahap "selesai".
+  const photoForm = (fields: Record<string, string>) => {
     const fd = new FormData();
-    for (const [k, v] of Object.entries({ taskTypeId, lat: "-5.4", lng: "105.26", accuracy: "10", ...extra })) fd.append(k, v);
-    fd.append("photo", new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])], { type: "image/jpeg" }), "f.jpg");
-    return fetch(baseUrl + "/reports", { method: "POST", headers: { cookie: cookies[who] }, body: fd });
+    for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+    const bytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(500)]);
+    fd.append("photo", new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }), "f.jpg");
+    return fd;
+  };
+  const report = async (who: string, taskTypeId: string, extra: Record<string, string> = {}) => {
+    const geo = { lat: "-5.4", lng: "105.26", accuracy: "10" };
+    const started = await fetch(baseUrl + "/reports", {
+      method: "POST", headers: { cookie: cookies[who] }, body: photoForm({ taskTypeId, ...geo }),
+    });
+    const id = (await started.json()).report.id;
+    return fetch(baseUrl + `/reports/${id}/complete`, {
+      method: "POST", headers: { cookie: cookies[who] }, body: photoForm({ ...geo, ...extra }),
+    });
   };
   const advance = (s = 60) => { clock = new Date(clock.getTime() + s * 1000); };
   const ledger = (userId: number, reason: string, delta: number, createdAt = clock) =>

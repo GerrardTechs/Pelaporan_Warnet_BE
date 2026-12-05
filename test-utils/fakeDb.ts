@@ -20,8 +20,9 @@ export function createFakeDb(clock: () => Date) {
     txError: null as (Error & { code?: string }) | null, // dilempar sekali oleh $transaction berikutnya
   };
 
-  const matches = (row: Row, where: Row = {}) =>
+  const matches = (row: Row, where: Row = {}): boolean =>
     Object.entries(where).every(([k, v]: [string, any]) => {
+      if (k === "OR") return (v as Row[]).some((w) => matches(row, w));
       if (v !== null && typeof v === "object" && !(v instanceof Date)) {
         return Object.entries(v).every(([op, val]: [string, any]) =>
           op === "in" ? val.includes(row[k])
@@ -35,7 +36,13 @@ export function createFakeDb(clock: () => Date) {
     });
   const pick = (row: Row, select?: Row) =>
     select ? Object.fromEntries(Object.keys(select).map((k) => [k, row[k]])) : { ...row };
-  const nextId = (rows: Row[]) => rows.reduce((m, r) => Math.max(m, r.id ?? 0), 0) + 1;
+  // Seperti autoincrement Postgres: id tidak dipakai ulang walau baris dihapus
+  const counters = new WeakMap<Row[], number>();
+  const nextId = (rows: Row[]) => {
+    const next = Math.max(counters.get(rows) ?? 0, rows.reduce((m, r) => Math.max(m, r.id ?? 0), 0)) + 1;
+    counters.set(rows, next);
+    return next;
+  };
   const byIdDesc = (a: Row, b: Row) => b.id - a.id;
 
   const withReport = (r: Row) => ({
@@ -107,9 +114,23 @@ export function createFakeDb(clock: () => Date) {
     },
     cleaningReport: {
       create: async ({ data }: any) => {
-        const row = { id: nextId(state.reports), voidedAt: null, voidReason: null, voidedById: null, ...data };
+        const row = {
+          id: nextId(state.reports), status: "COMPLETED", quantity: 1, pointsAwarded: 0,
+          photoAfterPath: null, photoAfterSha: null, photoBeforeSha: null, completedAt: null,
+          voidedAt: null, voidReason: null, voidedById: null, ...data,
+        };
         state.reports.push(row);
         return row;
+      },
+      update: async ({ where, data }: any) => {
+        const r = state.reports.find((x) => x.id === where.id);
+        if (!r) throw Object.assign(new Error("not found"), { code: "P2025" });
+        return Object.assign(r, data);
+      },
+      delete: async ({ where }: any) => {
+        const i = state.reports.findIndex((x) => x.id === where.id);
+        if (i < 0) throw Object.assign(new Error("not found"), { code: "P2025" });
+        return state.reports.splice(i, 1)[0];
       },
       findFirst: async ({ where }: any) => state.reports.find((r) => matches(r, where)) ?? null,
       findUnique: async ({ where, select }: any) => {
